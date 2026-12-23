@@ -1,0 +1,84 @@
+# Controla cada 5 minutos que serviciosdelsur.com.ar responda (ADR serviciosdelsur#0043).
+# Si se cae, abre un issue "La web está caída" (le llega un email al dueño) y la corrida falla
+# (otro email de GitHub). Cuando vuelve, comenta y cierra el issue. Una vez por mes se reactiva a sí
+# mismo: GitHub apaga los workflows programados de repos sin actividad en 60 días.
+name: Control de la web
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+    - cron: '17 12 1 * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  issues: write
+
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+env:
+  SITE_URL: https://serviciosdelsur.com.ar/
+  HEALTH_URL: https://serviciosdelsur.com.ar/api/health
+  ISSUE_TITLE: La web está caída
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Mantener el control activo
+        if: github.event.schedule == '17 12 1 * *'
+        run: gh api -X PUT "repos/$GH_REPO/actions/workflows/monitor.yml/enable"
+
+      - name: Probar la web (3 intentos)
+        id: probe
+        run: |
+          probe() {
+            curl -fsS -o /dev/null -m 20 -A 'serviciosdelsur-monitor' -w '%{http_code} en %{time_total}s' "$1"
+          }
+          for attempt in 1 2 3; do
+            if site=$(probe "$SITE_URL" 2>&1) && health=$(probe "$HEALTH_URL" 2>&1); then
+              echo "Anda: web $site, API $health"
+              echo "status=up" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Intento $attempt sin respuesta: web '${site:-}' API '${health:-}'"
+            [ "$attempt" -lt 3 ] && sleep 30
+          done
+          {
+            echo "status=down"
+            echo "detail=web: ${site:-sin respuesta} / API: ${health:-sin respuesta}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Avisar o cerrar el aviso
+        env:
+          STATUS: ${{ steps.probe.outputs.status }}
+          DETAIL: ${{ steps.probe.outputs.detail }}
+        run: |
+          open_issue=$(gh issue list --state open --search "in:title \"$ISSUE_TITLE\"" --json number --jq '.[0].number // empty')
+          now=$(TZ=America/Argentina/Buenos_Aires date '+%d/%m/%Y %H:%M')
+          if [ "$STATUS" = "up" ]; then
+            if [ -n "$open_issue" ]; then
+              gh issue comment "$open_issue" --body "Volvió a responder el $now (hora de Argentina)."
+              gh issue close "$open_issue"
+            fi
+            exit 0
+          fi
+          if [ -z "$open_issue" ]; then
+            gh issue create --title "$ISSUE_TITLE" --body "$(cat <<BODY
+          Desde el $now (hora de Argentina) la web no responde después de 3 intentos.
+
+          Detalle: $DETAIL
+
+          Qué hacer: si en 5 minutos no se arregla sola, reiniciá el servidor desde el panel de DonWeb
+          (Cloud & IaaS → Cloud Servers → Gestionar → Reiniciar) y avisale a Claude.
+          BODY
+          )"
+            echo "::error::La web no responde: $DETAIL"
+            exit 1
+          fi
+          echo "Sigue caída (issue #$open_issue abierto): $DETAIL"
